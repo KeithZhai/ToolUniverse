@@ -2956,3 +2956,461 @@ def test_specstream_backend_live_call():
     assert first["url"].startswith("http")
     assert first["rank"] == 1
     assert "api.specstream.ai" in data["provider_notice"]
+
+
+# --- TinyFish -------------------------------------------------------------
+
+
+class _FakeTinyFishResponse:
+    def __init__(self, payload, status_code=200, reason=""):
+        self._payload = payload
+        self.status_code = status_code
+        self.reason = reason
+
+    def json(self):
+        if isinstance(self._payload, Exception):
+            raise self._payload
+        return self._payload
+
+
+_TINYFISH_RESPONSE = {
+    "query": "python asyncio event loop",
+    "results": [
+        {
+            "position": 1,
+            "site_name": "docs.python.org",
+            "title": "Event Loop",
+            "snippet": "The event loop is the core of every asyncio application.",
+            "url": "https://docs.python.org/3/library/asyncio-eventloop.html",
+        }
+    ],
+    "total_results": 1,
+    "page": 0,
+}
+
+
+@pytest.mark.unit
+def test_tinyfish_search_requires_api_key(monkeypatch):
+    monkeypatch.delenv("TINYFISH_API_KEY", raising=False)
+
+    def unexpected_get(*args, **kwargs):
+        raise AssertionError("no request without a key")
+
+    monkeypatch.setattr(web_search_tool.requests, "get", unexpected_get)
+
+    with pytest.raises(RuntimeError, match="TINYFISH_API_KEY"):
+        _new_tool()._search_with_tinyfish(query="x", max_results=1)
+
+
+@pytest.mark.unit
+def test_tinyfish_search_sends_documented_request_and_parses_results(monkeypatch):
+    monkeypatch.setenv("TINYFISH_API_KEY", "  tinyfish-test-key\n")
+    captured = {}
+
+    def fake_get(url, *, params=None, headers=None, timeout=None):
+        captured["url"] = url
+        captured["params"] = params
+        captured["headers"] = headers
+        captured["timeout"] = timeout
+        return _FakeTinyFishResponse(_TINYFISH_RESPONSE)
+
+    monkeypatch.setattr(web_search_tool.requests, "get", fake_get)
+
+    results = _new_tool()._search_with_tinyfish(
+        query="python asyncio event loop", max_results=5
+    )
+
+    assert captured["url"] == "https://api.search.tinyfish.ai"
+    assert captured["params"] == {
+        "query": "python asyncio event loop",
+        "location": "US",
+    }
+    assert captured["headers"]["X-API-Key"] == "tinyfish-test-key"
+    assert "Authorization" not in captured["headers"]
+    assert captured["headers"]["User-Agent"] == "ToolUniverse/1.0"
+    assert captured["timeout"] == 30
+    assert results == [
+        {
+            "title": "Event Loop",
+            "url": "https://docs.python.org/3/library/asyncio-eventloop.html",
+            "snippet": "The event loop is the core of every asyncio application.",
+            "rank": 1,
+        }
+    ]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("region", "location"),
+    [
+        ("us-en", "US"),
+        ("uk-en", "GB"),
+        ("cn-zh", "CN"),
+        ("de-de", "DE"),
+        ("fr-fr", "FR"),
+        ("ja-jp", "JP"),
+    ],
+)
+def test_tinyfish_search_sends_region_as_location(monkeypatch, region, location):
+    monkeypatch.setenv("TINYFISH_API_KEY", "tinyfish-test-key")
+    captured = {}
+
+    def fake_get(url, *, params=None, headers=None, timeout=None):
+        captured["params"] = params
+        return _FakeTinyFishResponse({"results": []})
+
+    monkeypatch.setattr(web_search_tool.requests, "get", fake_get)
+
+    _new_tool()._search_with_tinyfish(query="x", max_results=3, region=region)
+
+    assert captured["params"]["location"] == location
+    assert "language" not in captured["params"]
+
+
+@pytest.mark.unit
+def test_tinyfish_search_prefers_the_request_scoped_key(monkeypatch):
+    monkeypatch.setenv("TINYFISH_API_KEY", "tinyfish-operator-key")
+    captured = {}
+
+    def fake_get(url, *, params=None, headers=None, timeout=None):
+        captured["headers"] = headers
+        return _FakeTinyFishResponse(_TINYFISH_RESPONSE)
+
+    monkeypatch.setattr(web_search_tool.requests, "get", fake_get)
+    tool = _new_tool()
+
+    with credential_context({"TINYFISH_API_KEY": "tinyfish-request-key"}):
+        tool._search_with_tinyfish(query="x", max_results=1)
+
+    assert captured["headers"]["X-API-Key"] == "tinyfish-request-key"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("status_code", "payload", "pattern"),
+    [
+        (
+            401,
+            {"error": {"code": "INVALID_API_KEY", "message": "Invalid key"}},
+            "rejected TINYFISH_API_KEY.*HTTP 401",
+        ),
+        (
+            402,
+            {
+                "error": {
+                    "code": "INSUFFICIENT_CREDITS",
+                    "message": "wallet balance too low",
+                }
+            },
+            "wallet balance is too low.*402.*wallet balance too low",
+        ),
+        (
+            429,
+            {"error": {"code": "RATE_LIMIT_EXCEEDED", "message": "slow down"}},
+            "rate limit or allowance.*429.*slow down",
+        ),
+        (
+            400,
+            {"error": {"code": "INVALID_REQUEST", "message": "bad location"}},
+            "400.*bad location",
+        ),
+        (503, {"error": {"code": "SERVICE_UNAVAILABLE"}}, "503.*SERVICE_UNAVAILABLE"),
+        (502, ValueError("not json"), "502.*Bad Gateway"),
+    ],
+)
+def test_tinyfish_search_surfaces_http_errors(
+    monkeypatch, status_code, payload, pattern
+):
+    monkeypatch.setenv("TINYFISH_API_KEY", "tinyfish-test-key")
+    monkeypatch.setattr(
+        web_search_tool.requests,
+        "get",
+        lambda *a, **k: _FakeTinyFishResponse(
+            payload, status_code=status_code, reason="Bad Gateway"
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match=pattern):
+        _new_tool()._search_with_tinyfish(query="x", max_results=1)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "payload",
+    [{}, {"results": {}}, {"results": "nope"}, "not a dict", ValueError("not json")],
+)
+def test_tinyfish_search_rejects_malformed_bodies(monkeypatch, payload):
+    monkeypatch.setenv("TINYFISH_API_KEY", "tinyfish-test-key")
+    monkeypatch.setattr(
+        web_search_tool.requests,
+        "get",
+        lambda *a, **k: _FakeTinyFishResponse(payload),
+    )
+
+    with pytest.raises(RuntimeError):
+        _new_tool()._search_with_tinyfish(query="x", max_results=1)
+
+
+@pytest.mark.unit
+def test_tinyfish_search_skips_malformed_items_and_truncates(monkeypatch):
+    monkeypatch.setenv("TINYFISH_API_KEY", "tinyfish-test-key")
+    raw_results = [
+        None,
+        {},
+        {"url": ""},
+        {"title": None, "url": "https://example.com/a"},
+        {"title": 12, "url": "https://example.com/b", "snippet": 3},
+        {"title": "C", "url": "https://example.com/c", "snippet": "c"},
+    ]
+    monkeypatch.setattr(
+        web_search_tool.requests,
+        "get",
+        lambda *a, **k: _FakeTinyFishResponse({"results": raw_results}),
+    )
+
+    results = _new_tool()._search_with_tinyfish(query="x", max_results=2)
+
+    assert results == [
+        {"title": "", "url": "https://example.com/a", "snippet": "", "rank": 1},
+        {"title": "", "url": "https://example.com/b", "snippet": "", "rank": 2},
+    ]
+
+
+@pytest.mark.unit
+def test_tinyfish_search_returns_at_most_ten_results(monkeypatch):
+    monkeypatch.setenv("TINYFISH_API_KEY", "tinyfish-test-key")
+    raw_results = [
+        {"title": str(i), "url": f"https://example.com/{i}", "snippet": ""}
+        for i in range(15)
+    ]
+    monkeypatch.setattr(
+        web_search_tool.requests,
+        "get",
+        lambda *a, **k: _FakeTinyFishResponse({"results": raw_results}),
+    )
+
+    results = _new_tool()._search_with_tinyfish(query="x", max_results=50)
+
+    assert len(results) == 10
+    assert [r["rank"] for r in results] == list(range(1, 11))
+
+
+@pytest.mark.unit
+def test_tinyfish_backend_reports_success(monkeypatch):
+    tool = _new_tool()
+    captured = {}
+
+    def fake_search(**kwargs):
+        captured.update(kwargs)
+        return [{"title": "R", "url": "https://example.com", "snippet": "s", "rank": 1}]
+
+    monkeypatch.setattr(tool, "_search_with_tinyfish", fake_search)
+    monkeypatch.setattr(web_search_tool.time, "sleep", lambda _: None)
+
+    result = tool.run({"query": "test query", "backend": "tinyfish", "region": "uk-en"})
+
+    assert result["status"] == "success"
+    assert captured["region"] == "uk-en"
+    assert result["data"]["backend_used"] == "tinyfish"
+    assert result["data"]["attempted_backends"] == ["tinyfish"]
+    assert "api.search.tinyfish.ai" in result["data"]["provider_notice"]
+    assert "patient-identifying" in result["data"]["provider_notice"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("safesearch", ["on", "off"])
+def test_tinyfish_backend_rejects_safesearch(monkeypatch, safesearch):
+    tool = _new_tool()
+
+    def unexpected_call(**kwargs):
+        raise AssertionError("TinyFish must not be called with safesearch set")
+
+    monkeypatch.setattr(tool, "_search_with_tinyfish", unexpected_call)
+
+    result = tool.run(
+        {"query": "test query", "backend": "tinyfish", "safesearch": safesearch}
+    )
+
+    assert result["status"] == "error"
+    assert (
+        "The TinyFish backend does not support the safesearch control"
+        in result["error"]
+    )
+
+
+@pytest.mark.unit
+def test_serpbase_safesearch_message_is_unchanged():
+    result = _new_tool().run(
+        {"query": "test query", "backend": "serpbase", "safesearch": "off"}
+    )
+
+    assert result["status"] == "error"
+    assert (
+        "The SerpBase backend does not support the safesearch control"
+        in result["error"]
+    )
+
+
+@pytest.mark.unit
+def test_tinyfish_backend_without_key_falls_back_to_auto(monkeypatch):
+    monkeypatch.delenv("TINYFISH_API_KEY", raising=False)
+    tool = _new_tool()
+    monkeypatch.setattr(
+        tool,
+        "_search_with_ddgs",
+        lambda **kwargs: [
+            {"title": "F", "url": "https://fallback.example", "snippet": "", "rank": 1}
+        ],
+    )
+    monkeypatch.setattr(web_search_tool.time, "sleep", lambda _: None)
+
+    result = tool.run({"query": "test query", "backend": "tinyfish"})
+
+    data = result["data"]
+    assert result["status"] == "success"
+    assert data["backend_used"] == "auto"
+    assert data["attempted_backends"] == ["tinyfish", "auto"]
+    assert "TINYFISH_API_KEY" in data["provider_errors"]["tinyfish"]
+    assert data["provider_notice"] == web_search_tool.TINYFISH_PROVIDER_NOTICE
+
+
+@pytest.mark.unit
+def test_tinyfish_empty_results_fall_back_without_provider_error(monkeypatch):
+    monkeypatch.setenv("TINYFISH_API_KEY", "tinyfish-test-key")
+    tool = _new_tool()
+    monkeypatch.setattr(
+        web_search_tool.requests,
+        "get",
+        lambda *a, **k: _FakeTinyFishResponse({"results": []}),
+    )
+    monkeypatch.setattr(
+        tool,
+        "_search_with_ddgs",
+        lambda **kwargs: [
+            {"title": "F", "url": "https://fallback.example", "snippet": "", "rank": 1}
+        ],
+    )
+    monkeypatch.setattr(web_search_tool.time, "sleep", lambda _: None)
+
+    result = tool.run({"query": "x", "backend": "tinyfish"})
+
+    data = result["data"]
+    assert data["attempted_backends"][0] == "tinyfish"
+    assert data["backend_used"] != "tinyfish"
+    assert "tinyfish" not in data.get("provider_errors", {})
+
+
+@pytest.mark.unit
+def test_tinyfish_all_provider_failure_keeps_disclosure(monkeypatch):
+    tool = _new_tool()
+
+    def always_fail(**kwargs):
+        raise RuntimeError("simulated provider failure")
+
+    monkeypatch.setattr(tool, "_search_with_tinyfish", always_fail)
+    monkeypatch.setattr(tool, "_search_with_ddgs", always_fail)
+    monkeypatch.setattr(tool, "_search_with_duckduckgo_html", always_fail)
+    monkeypatch.setattr(tool, "_search_with_wikipedia_api", always_fail)
+
+    result = tool.run({"query": "test query", "backend": "tinyfish"})
+
+    assert result["data"]["backend_used"] == "none"
+    assert result["data"]["all_providers_failed"] is True
+    assert "api.search.tinyfish.ai" in result["data"]["provider_notice"]
+
+
+@pytest.mark.unit
+def test_auto_backend_does_not_call_tinyfish(monkeypatch):
+    tool = _new_tool()
+
+    def unexpected_call(**kwargs):
+        raise AssertionError("TinyFish must remain opt-in")
+
+    monkeypatch.setattr(tool, "_search_with_tinyfish", unexpected_call)
+    monkeypatch.setattr(
+        tool,
+        "_search_with_ddgs",
+        lambda **kwargs: [
+            {"title": "D", "url": "https://default.example", "snippet": "", "rank": 1}
+        ],
+    )
+    monkeypatch.setattr(web_search_tool.time, "sleep", lambda _: None)
+
+    result = tool.run({"query": "test query", "backend": "auto"})
+
+    assert "tinyfish" not in result["data"]["attempted_backends"]
+    assert "provider_notice" not in result["data"]
+
+
+@pytest.mark.unit
+def test_api_documentation_search_forwards_tinyfish_backend(monkeypatch):
+    tool = _new_api_docs_tool()
+    captured = {}
+
+    def fake_search(**kwargs):
+        captured.update(kwargs)
+        return (
+            [{"title": "D", "url": "https://docs.example", "snippet": "", "rank": 1}],
+            "tinyfish",
+            ["tinyfish"],
+            None,
+            {},
+        )
+
+    monkeypatch.setattr(tool, "_search_with_fallback", fake_search)
+    monkeypatch.setattr(web_search_tool.time, "sleep", lambda _: None)
+
+    result = tool.run({"query": "FastMCP Client", "backend": "tinyfish"})
+
+    assert captured["backend"] == "tinyfish"
+    assert result["data"]["backend_used"] == "tinyfish"
+    assert "api.search.tinyfish.ai" in result["data"]["provider_notice"]
+
+
+@pytest.mark.unit
+def test_tinyfish_backend_is_declared_in_both_tool_schemas():
+    import json as json_module
+
+    config_path = (
+        Path(web_search_tool.__file__).parent / "data" / "web_search_tools.json"
+    )
+    configs = json_module.loads(config_path.read_text(encoding="utf-8"))
+    by_name = {config["name"]: config for config in configs}
+
+    for name in ("web_search", "web_api_documentation_search"):
+        enum = by_name[name]["parameter"]["properties"]["backend"]["enum"]
+        assert enum[enum.index("specstream") + 1] == "tinyfish"
+    assert "TINYFISH_API_KEY" in by_name["web_search"]["optional_api_keys"]
+    assert "TINYFISH_API_KEY" in by_name["web_search"]["api_key_info"]
+
+
+@pytest.mark.integration
+@pytest.mark.network
+@pytest.mark.require_api_keys
+def test_tinyfish_backend_live_call():
+    """Opt-in live check against the real endpoint (excluded by default via the
+    `network` and `require_api_keys` markers). Skips without TINYFISH_API_KEY,
+    and whenever TinyFish did not serve the search (the backend then falls back
+    to DDGS, which is correct behavior)."""
+    import os
+
+    if not os.environ.get("TINYFISH_API_KEY"):
+        pytest.skip("TINYFISH_API_KEY is not set")
+
+    result = _new_tool().run(
+        {"query": "python asyncio event loop", "backend": "tinyfish", "max_results": 3}
+    )
+
+    data = result["data"]
+    if data["backend_used"] != "tinyfish":
+        reason = data.get("provider_errors", {}).get(
+            "tinyfish", "no provider error reported"
+        )
+        pytest.skip(f"TinyFish did not serve this search: {reason}")
+
+    assert result["status"] == "success"
+    assert 1 <= data["total_results"] <= 3
+    first = data["results"][0]
+    assert first["url"].startswith("http")
+    assert first["rank"] == 1
+    assert "api.search.tinyfish.ai" in data["provider_notice"]

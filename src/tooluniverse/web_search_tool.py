@@ -1,6 +1,6 @@
 """Web search tools for ToolUniverse using DDGS plus opt-in hosted backends
 (Parallel Search MCP, SerpBase, Firecrawl Search, Outcrawl Search, Sofya Search,
-Keenable Search, SpecStream Search API)."""
+Keenable Search, SpecStream Search API, TinyFish Search)."""
 
 import importlib.util
 import json
@@ -89,13 +89,23 @@ _SPECSTREAM_SAFE_LEVELS = {"on": "strict", "moderate": "moderate", "off": "off"}
 # SpecStream accepts ``num`` from 1 to 100.
 _SPECSTREAM_MAX_NUM = 100
 
+TINYFISH_SEARCH_URL = "https://api.search.tinyfish.ai"
+TINYFISH_PROVIDER_NOTICE = (
+    "Query sent to TinyFish's hosted third-party Search API at "
+    f"{TINYFISH_SEARCH_URL}. ToolUniverse region is applied as a country code "
+    "only and safesearch is not applied by this backend; do not submit "
+    "sensitive or patient-identifying information."
+)
+# TinyFish returns one page of at most 10 results per request.
+_TINYFISH_MAX_RESULTS = 10
+
 
 def _country_code_from_region(region: str) -> str:
     """Map a DDGS-style region such as ``uk-en`` to an ISO country code.
 
     Firecrawl and SpecStream both take only an ISO 3166-1 alpha-2 country code
-    as ``country``; the language half of the ToolUniverse region has no
-    equivalent and is not sent.
+    as ``country`` (TinyFish as ``location``); the language half of the
+    ToolUniverse region is not sent.
     """
     country, _, _ = (region or "").partition("-")
     country = country.strip().lower()
@@ -806,6 +816,100 @@ print(json.dumps(results))
 
         return results
 
+    def _search_with_tinyfish(
+        self, query: str, max_results: int, region: str = "us-en"
+    ) -> List[Dict[str, Any]]:
+        """Search with TinyFish's Search API and normalize its results.
+
+        Requires TINYFISH_API_KEY, resolved per call from the request's
+        credential scope when one is active, otherwise from the environment.
+        The country half of ``region`` is sent as ``location``; TinyFish
+        resolves the result language from it. One request returns one page of
+        at most 10 results, so ``max_results`` is capped there. Failures come
+        back as a non-2xx status with ``{"error": {"code", "message"}}`` in the
+        body; the body is read first to keep its message, then the status is
+        enforced.
+        """
+        api_key = (self.credential("TINYFISH_API_KEY") or "").strip()
+        if not api_key:
+            raise RuntimeError(
+                "TINYFISH_API_KEY environment variable is not set. "
+                "Create a key at https://agent.tinyfish.ai/api-keys."
+            )
+
+        response = requests.get(
+            TINYFISH_SEARCH_URL,
+            params={
+                "query": query,
+                "location": _country_code_from_region(region),
+            },
+            headers={
+                "X-API-Key": api_key,
+                "User-Agent": "ToolUniverse/1.0",
+            },
+            timeout=30,
+        )
+
+        try:
+            data = response.json()
+        except ValueError:
+            data = None
+        body_error = None
+        if isinstance(data, dict) and isinstance(data.get("error"), dict):
+            body_error = data["error"].get("message")
+            if not isinstance(body_error, str) or not body_error:
+                body_error = data["error"].get("code")
+            if not isinstance(body_error, str):
+                body_error = None
+
+        if response.status_code == 401:
+            raise RuntimeError("TinyFish Search rejected TINYFISH_API_KEY (HTTP 401).")
+        if response.status_code == 402:
+            detail = f" {body_error}" if body_error else ""
+            raise RuntimeError(
+                "TinyFish Search allowance used and the account's wallet "
+                f"balance is too low (HTTP 402).{detail}"
+            )
+        if response.status_code == 429:
+            detail = f" {body_error}" if body_error else ""
+            raise RuntimeError(
+                f"TinyFish Search rate limit or allowance reached (HTTP 429).{detail}"
+            )
+        if response.status_code >= 400:
+            message = body_error or response.reason or "request failed"
+            raise RuntimeError(
+                f"TinyFish Search API error (HTTP {response.status_code}): {message}"
+            )
+
+        if not isinstance(data, dict):
+            raise RuntimeError("TinyFish Search response was not a JSON object")
+        raw_results = data.get("results")
+        if not isinstance(raw_results, list):
+            raise RuntimeError("TinyFish Search response did not include results")
+
+        limit = min(max_results, _TINYFISH_MAX_RESULTS)
+        results = []
+        for item in raw_results:
+            if not isinstance(item, dict):
+                continue
+            url = item.get("url")
+            if not isinstance(url, str) or not url:
+                continue
+            title = item.get("title")
+            snippet = item.get("snippet")
+            results.append(
+                {
+                    "title": title if isinstance(title, str) else "",
+                    "url": url,
+                    "snippet": snippet if isinstance(snippet, str) else "",
+                    "rank": len(results) + 1,
+                }
+            )
+            if len(results) >= limit:
+                break
+
+        return results
+
     def _search_with_fallback(
         self,
         query: str,
@@ -990,6 +1094,28 @@ print(json.dumps(results))
 
             # Explicit providers fall back to DDGS auto today. Preserve that
             # contract without adding SpecStream to the default provider chain.
+            backends_to_try = ["auto"]
+        elif backend == "tinyfish":
+            attempted_backends.append("tinyfish")
+            try:
+                results = self._search_with_tinyfish(
+                    query=query, max_results=max_results, region=region
+                )
+                if results:
+                    return (
+                        results,
+                        "tinyfish",
+                        attempted_backends,
+                        None,
+                        provider_errors,
+                    )
+                had_empty_success = True
+            except Exception as error:
+                last_error = str(error)
+                provider_errors["tinyfish"] = str(error)
+
+            # Explicit providers fall back to DDGS auto today. Preserve that
+            # contract without adding TinyFish to the default provider chain.
             backends_to_try = ["auto"]
         elif backend == "auto":
             # Try the explicit DuckDuckGo backend first. It tends to fail with
@@ -1242,9 +1368,10 @@ print(json.dumps(results))
                         },
                     }
 
-            if backend == "serpbase" and safesearch != "moderate":
+            if backend in ("serpbase", "tinyfish") and safesearch != "moderate":
+                name = "SerpBase" if backend == "serpbase" else "TinyFish"
                 error_msg = (
-                    "The SerpBase backend does not support the safesearch "
+                    f"The {name} backend does not support the safesearch "
                     "control. Omit it or use a DDGS backend."
                 )
                 return {
@@ -1316,6 +1443,8 @@ print(json.dumps(results))
                     response["data"]["provider_notice"] = KEENABLE_PROVIDER_NOTICE
                 if "specstream" in attempted_backends:
                     response["data"]["provider_notice"] = SPECSTREAM_PROVIDER_NOTICE
+                if "tinyfish" in attempted_backends:
+                    response["data"]["provider_notice"] = TINYFISH_PROVIDER_NOTICE
                 return response
 
             # Add rate limiting to be respectful
@@ -1346,6 +1475,8 @@ print(json.dumps(results))
                 result_data["provider_notice"] = KEENABLE_PROVIDER_NOTICE
             if "specstream" in attempted_backends:
                 result_data["provider_notice"] = SPECSTREAM_PROVIDER_NOTICE
+            if "tinyfish" in attempted_backends:
+                result_data["provider_notice"] = TINYFISH_PROVIDER_NOTICE
 
             return {"status": "success", "data": result_data}
 

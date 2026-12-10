@@ -806,6 +806,18 @@
     ]
   },
   {
+    "name": "TINYFISH_API_KEY",
+    "requirement": "optional",
+    "type": "secret",
+    "domain": "Other",
+    "register_url": "https://agent.tinyfish.ai/api-keys",
+    "purpose": "Authenticate the backend='tinyfish' option (TinyFish Search, https://api.search.tinyfish.ai).",
+    "without": "web_search still works via DDGS/Parallel/DuckDuckGo-HTML/Wikipedia; backend='tinyfish' falls back to the normal DDGS chain without it.",
+    "used_by": [
+      "web_search_tools.json"
+    ]
+  },
+  {
     "name": "TXAGENT_MCP_SERVER_HOST",
     "requirement": "required",
     "type": "endpoint",
