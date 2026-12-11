@@ -845,6 +845,8 @@ print(json.dumps(results))
             },
             headers={
                 "X-API-Key": api_key,
+                # Lets TinyFish attribute the request to ToolUniverse.
+                "X-TF-Client-Name": "tooluniverse",
                 "User-Agent": "ToolUniverse/1.0",
             },
             timeout=30,

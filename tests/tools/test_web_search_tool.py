@@ -3026,6 +3026,7 @@ def test_tinyfish_search_sends_documented_request_and_parses_results(monkeypatch
         "location": "US",
     }
     assert captured["headers"]["X-API-Key"] == "tinyfish-test-key"
+    assert captured["headers"]["X-TF-Client-Name"] == "tooluniverse"
     assert "Authorization" not in captured["headers"]
     assert captured["headers"]["User-Agent"] == "ToolUniverse/1.0"
     assert captured["timeout"] == 30
